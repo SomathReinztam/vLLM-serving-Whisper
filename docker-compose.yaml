@@ -1,0 +1,62 @@
+services:
+
+  # ── ASR: Whisper large-v3-turbo (FP8) en GPU 0 ─────────────────────────────
+  # Modelo pequeño (~0.8 B params, ~1 GB de pesos en FP8) → cabe de sobra en una
+  # sola RTX 4000 Ada de 20 GB; NO necesita tensor-parallel. Expone la API
+  # OpenAI-compatible de transcripción en /v1/audio/transcriptions (y traducción
+  # en /v1/audio/translations). vLLM aplica continuous batching automáticamente.
+  #
+  # ⚠️ Config "solo whisper por ahora": asume que gemma (que reserva 0.93 de las
+  # GPUs 0 y 1) NO corre a la vez. Whisper toma la GPU 0 con util 0.5. Si más
+  # adelante quieres convivir con gemma, baja este util (~0.12) o muévelo a otra
+  # device_id libre — ver README.
+  # ──────────────────────────────────────────────────────────────────────────
+  vllm-whisper:
+    build:
+      context: .
+      dockerfile: Dockerfile.vLLM
+    command:
+      - neuralmagic/whisper-large-v3-turbo-FP8-Dynamic
+      - --served-model-name
+      - whisper-large-v3-turbo
+      # Registra explícitamente el endpoint /v1/audio/transcriptions. En versiones
+      # recientes se auto-detecta, pero fijarlo evita un 404 si la detección falla.
+      - --task
+      - transcription
+      - --port
+      - "8000"
+      # Whisper tiene una ventana fija de 448 tokens de salida por chunk de 30 s.
+      # No tiene sentido subirlo: es el límite arquitectónico del decoder.
+      - --max-model-len
+      - "448"
+      # Nº máximo de secuencias concurrentes. El modelo es ligero y el KV por
+      # secuencia es diminuto (448 tokens), así que admite mucho paralelismo.
+      # El model card usa 400 para batch offline; para servir, 16 es un punto
+      # equilibrado (súbelo si tienes VRAM libre y quieres más throughput).
+      - --max-num-seqs
+      - "16"
+      # 0.5 de una GPU de 20 GB = ~10 GB: sobra para pesos + KV. Bájalo a ~0.12
+      # si quieres compartir GPU con gemma.
+      - --gpu-memory-utilization
+      - "0.5"
+      - --trust-remote-code
+    ports:
+      - "8003:8000"
+    volumes:
+      - /home/aiteam/.cache/huggingface:/root/.cache/huggingface
+    environment:
+      - HUGGING_FACE_HUB_TOKEN=${HF_TOKEN:-}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 20
+      start_period: 300s
+    restart: unless-stopped
